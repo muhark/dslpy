@@ -1,153 +1,162 @@
 """
-Tests for dsl.data_utils module
+Tests for dsl.data_utils (DSLData).
 """
 
-import pytest
 import numpy as np
 import pandas as pd
-from dsl.data_utils import DSLDatasetColumns, DSLDataset
+import pytest
 
-from dsl.data_utils import (
-    DSLDatasetColumns,
-    DSLDataset
-)
+from dsl.data_utils import DSLData, _as_str_list
+
 
 @pytest.fixture
 def sample_df():
-    return pd.DataFrame({
-        "y": [1.0, 2.0, np.nan, 4.0],
-        "Q1": [0.9, 2.1, 3.0, 4.2],
-        "Q2": [1.1, 1.9, 2.8, 3.9],
-        "X1": [10, 20, 30, 40],
-        "X2": [5, 15, 25, 35],
-        "W1": [100, 200, 300, 400],
-        "pi": [0.1, 0.2, 0.3, 0.4],
-        "R": [1, 1, 0, 1]
-    })
-
-def test_DSLDatasetColumns_str_list(sample_df):
-    # Test with string columns
-    cols = DSLDatasetColumns(
-        gold_standard_col="y",
-        predicted_val_cols="Q1",
+    return pd.DataFrame(
+        {
+            "y": [1.0, 0.0, np.nan, 1.0, np.nan, 0.0],
+            "Q1": [1.0, 0.0, 1.0, 1.0, 0.0, 0.0],
+            "Q2": [0.0, 0.0, 1.0, 1.0, 1.0, 0.0],
+            "X1": [0.3, -1.2, 0.7, 1.1, -0.4, 0.2],
+            "X2": [1.0, 0.5, -0.3, 0.8, 0.1, -0.9],
+            "grp": ["a", "b", "a", "b", "a", "b"],
+            "pi": [0.5, 0.5, 0.5, 0.5, 0.5, 0.5],
+            "R": [1, 1, 0, 1, 0, 1],
+        }
     )
-    assert cols.predicted_val_cols == ["Q1"]
-    cols.check_columns(sample_df)
-
-    # Test with list columns
-    cols = DSLDatasetColumns(
-        gold_standard_col="y",
-        predicted_val_cols=["Q1", "Q2"],
-        regressor_cols=["X1"],
-        predictor_cols="W1",
-        sample_weights="pi",
-        missing_indicator="R"
-    )
-    assert cols.predicted_val_cols == ["Q1", "Q2"]
-    assert cols.regressor_cols == ["X1"]
-    assert cols.predictor_cols == ["W1"]
-    cols.check_columns(sample_df)
-
-def test_DSLDatasetColumns_str_list(sample_df):
-    # Test with string and list columns
-    cols = DSLDatasetColumns(
-        gold_standard_col="y",
-        predicted_val_cols=["Q1", "Q2"],
-        regressor_cols="X1",
-        predictor_cols=["W1"],
-        sample_weights="pi",
-        missing_indicator="R"
-    )
-    assert cols.predicted_val_cols == ["Q1", "Q2"]
-    assert cols.regressor_cols == ["X1"]
-    assert cols.predictor_cols == ["W1"]
-    cols.check_columns(sample_df)
 
 
-def test_DSLDatasetColumns_invalid_type():
-    # Test with invalid type for predicted_val_cols
+def test_as_str_list_coercion():
+    assert _as_str_list("x", "arg") == ["x"]
+    assert _as_str_list(["x", "y"], "arg") == ["x", "y"]
+    assert _as_str_list(None, "arg") == []
+
+
+def test_as_str_list_rejects_non_string():
     with pytest.raises(TypeError):
-        DSLDatasetColumns(
-            gold_standard_col="y",
-            predicted_val_cols=123,  # Invalid type
-            regressor_cols="X1"
-        )    
+        _as_str_list(123, "proxy")
+    with pytest.raises(TypeError):
+        _as_str_list(["ok", 5], "proxy")
 
 
-def test_DSLDatasetColumns_missing_column(sample_df):
-    cols = DSLDatasetColumns(
-        gold_standard_col="y",
-        predicted_val_cols="Q1",
-        regressor_cols="X1",
-        predictor_cols="W1",
-        sample_weights="pi",
-        missing_indicator="R"
+def test_from_frame_formula(sample_df):
+    d = DSLData.from_frame(
+        sample_df,
+        formula="y ~ X1 + X2",
+        proxy=["Q1", "Q2"],
+        covariates="X1",
+        labeled="R",
+        sample_prob="pi",
     )
-    bad_df = sample_df.drop(columns=["Q1"])
-    with pytest.raises(AssertionError):
-        cols.check_columns(bad_df)
+    assert d.outcome == "y"
+    assert d.n == 6
+    # Intercept + X1 + X2
+    assert d.X.shape == (6, 3)
+    assert d.design_terms[0] == "Intercept"
+    # Z = [Q1, Q2, X1]
+    assert d.Z.shape == (6, 3)
+    assert d.nuisance_terms == ["Q1", "Q2", "X1"]
+    assert d.R.dtype == bool
+    assert d.n_labeled == 4
+    assert np.allclose(d.pi, 0.5)
+    # NaN retained for unlabeled units
+    assert np.isnan(d.y[2]) and np.isnan(d.y[4])
 
 
-def test_DSLDataset_basic(sample_df):
-    ds = DSLDataset(
-        data=sample_df,
-        gold_standard_col="y",
-        predicted_val_cols=["Q1", "Q2"],
-        regressor_cols=["X1", "X2"],
-        predictor_cols="W1",
-        sample_weights="pi",
-        missing_indicator="R"
+def test_formula_supports_patsy_transforms(sample_df):
+    d = DSLData.from_frame(
+        sample_df,
+        formula="y ~ X1 + I(X1**2) + C(grp)",
+        proxy="Q1",
+        labeled="R",
     )
-    assert isinstance(ds.y, np.ndarray)
-    assert ds.y.shape == (4,)
-    assert ds.Q.shape == (4, 2)
-    assert ds.X.shape == (4, 2)
-    assert ds.W.shape == (4, 1)
-    assert ds.pi.shape == (4,)
-    assert ds.R.shape == (4,)
-    assert ds.random_seed == 634
+    # Intercept + X1 + I(X1**2) + one dummy for the 2-level factor
+    assert d.X.shape == (6, 4)
+    assert "I(X1 ** 2)" in d.design_terms
 
-def test_DSLDataset_default_weights_and_missing(sample_df):
-    ds = DSLDataset(
-        data=sample_df,
-        gold_standard_col="y",
-        predicted_val_cols="Q1",
-        regressor_cols="X1"
-    )
-    assert np.allclose(ds.pi, np.repeat(0.25, 4))
-    assert np.array_equal(ds.R, sample_df["y"].notna().values)
 
-def test_DSLDataset_getitem(sample_df):
-    ds = DSLDataset(
-        data=sample_df,
-        gold_standard_col="y",
-        predicted_val_cols=["Q1", "Q2"],
-        regressor_cols="X1",
-        predictor_cols="W1"
+def test_covariates_accept_patsy_terms(sample_df):
+    d = DSLData.from_frame(
+        sample_df,
+        formula="y ~ X1",
+        proxy="Q1",
+        covariates=["X2", "C(grp)"],
+        labeled="R",
     )
-    ds2 = ds[:2]
-    assert isinstance(ds2, DSLDataset)
-    assert ds2.y.shape == (2,)
-    assert ds2.Q.shape == (2, 2)
-    assert ds2.X.shape == (2, 1)
-    assert ds2.W.shape == (2, 1)
-    assert ds2.random_seed == ds.random_seed
+    # Z = [Q1, X2, C(grp)[T.b]]
+    assert d.Z.shape == (6, 3)
+    assert d.nuisance_terms[0] == "Q1"
 
-def test_DSLDataset_no_WX(sample_df):
-    ds = DSLDataset(
-        data=sample_df,
-        gold_standard_col="y",
-        predicted_val_cols=["Q1", "Q2"]
-    )
-    assert ds.W is None
-    assert ds.QWX.shape == (len(sample_df), 2)  # Q1, Q2
 
-def test_DSLDataset_QWX_shape(sample_df):
-    ds = DSLDataset(
-        data=sample_df,
-        gold_standard_col="y",
-        predicted_val_cols=["Q1", "Q2"],
-        regressor_cols="X1",
-        predictor_cols="W1"
+def test_formula_lhs_must_be_plain_column(sample_df):
+    with pytest.raises(ValueError, match="left-hand side"):
+        DSLData.from_frame(sample_df, formula="np.log(y) ~ X1", proxy="Q1", labeled="R")
+
+
+def test_from_frame_design_cols_requires_outcome(sample_df):
+    with pytest.raises(TypeError):
+        DSLData.from_frame(sample_df, design_cols=["X1", "X2"], proxy="Q1")
+
+
+def test_from_frame_design_cols(sample_df):
+    d = DSLData.from_frame(
+        sample_df,
+        design_cols=["X1", "X2"],
+        outcome="y",
+        proxy="Q1",
+        labeled="R",
     )
-    assert ds.QWX.shape == (len(sample_df), 4)  # Q1, Q2, X1, W1
+    assert d.design_terms == ["Intercept", "X1", "X2"]
+    assert d.X.shape == (6, 3)
+    assert np.allclose(d.X[:, 0], 1.0)
+
+
+def test_from_frame_mean_has_no_design(sample_df):
+    d = DSLData.from_frame(sample_df, outcome="y", proxy="Q1", labeled="R")
+    assert d.X is None
+    assert d.design_terms is None
+
+
+def test_categorical_covariate_is_dummy_expanded(sample_df):
+    d = DSLData.from_frame(
+        sample_df, outcome="y", proxy="Q1", covariates="grp", labeled="R"
+    )
+    # proxy + one treatment-coded dummy for the 2-level factor
+    assert d.Z.shape == (6, 2)
+
+
+def test_default_labeled_from_missingness(sample_df):
+    d = DSLData.from_frame(sample_df.drop(columns="R"), formula="y ~ X1", proxy="Q1")
+    assert np.array_equal(d.R, sample_df["y"].notna().to_numpy())
+
+
+def test_default_pi_is_one(sample_df):
+    d = DSLData.from_frame(sample_df, formula="y ~ X1", proxy="Q1", labeled="R")
+    assert np.allclose(d.pi, 1.0)
+
+
+def test_constant_pi_float(sample_df):
+    d = DSLData.from_frame(
+        sample_df, formula="y ~ X1", proxy="Q1", labeled="R", sample_prob=0.25
+    )
+    assert np.allclose(d.pi, 0.25)
+
+
+def test_missing_column_raises(sample_df):
+    with pytest.raises(KeyError):
+        DSLData.from_frame(sample_df, formula="y ~ X1", proxy="nope", labeled="R")
+
+
+def test_labeled_unit_missing_outcome_raises(sample_df):
+    bad = sample_df.copy()
+    bad.loc[0, "y"] = np.nan  # row 0 has R == 1
+    with pytest.raises(ValueError, match="non-missing outcome"):
+        DSLData.from_frame(bad, formula="y ~ X1", proxy="Q1", labeled="R")
+
+
+def test_nonpositive_pi_for_labeled_raises(sample_df):
+    bad = sample_df.copy()
+    bad.loc[0, "pi"] = 0.0
+    with pytest.raises(ValueError, match="strictly positive"):
+        DSLData.from_frame(
+            bad, formula="y ~ X1", proxy="Q1", labeled="R", sample_prob="pi"
+        )
