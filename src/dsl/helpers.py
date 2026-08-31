@@ -8,7 +8,7 @@ Authors:
 import numpy as np
 from typing import Optional
 from numpy.typing import ArrayLike, NDArray
-from scipy.optimize import minimize
+from scipy.stats import norm
 from numba import njit
 
 
@@ -42,15 +42,15 @@ def _logistic(r: ArrayLike) -> NDArray[np.float64]:
 
 def _zscore(alpha: float = 0.05) -> float:
     """
-    Function to calculate the z-score for a given alpha level.
-    
+    Function to calculate the two-sided normal z-score for a given alpha level.
+
     Args:
         alpha (float): Significance level (default: 0.05)
 
     Returns:
         float: z-score corresponding to the alpha level
     """
-    return np.abs(np.percentile(np.random.normal(size=10000), 100 * (1 - alpha / 2)))
+    return float(norm.ppf(1 - alpha / 2))
 
 
 def _confidence_intervals(coef: NDArray[np.float64], se: NDArray[np.float64], alpha: float = 0.05) -> NDArray[np.float64]:
@@ -93,7 +93,9 @@ def _logit_jacobian(
     inv_logit = _logistic(X @ beta)
     A = (Y - inv_logit).T @ X
     B = (-(inv_logit) * (1 - inv_logit)) @ X2
-    out = cons * A * B + lam * np.mean(2 * np.abs(beta))
+    # Gradient of the L2 ridge term ``lam * mean(beta ** 2)`` used in _logit_objective.
+    penalty_grad = lam * 2.0 * beta / beta.shape[0]
+    out = cons * A * B + penalty_grad
     return out
 
 # Mean estimator
