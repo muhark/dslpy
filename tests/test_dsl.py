@@ -1,13 +1,13 @@
 """
-End-to-end tests for the DSL estimators (DSLLogit, DSLMean).
+End-to-end tests for the DSL estimators (DSLLogit, DSLMean, DSLLinear).
 """
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from dsl import DSLLogit, DSLMean
-from dsl.estimators import LogisticRegression, ModelResult
+from dsl import DSLLinear, DSLLogit, DSLMean
+from dsl.estimators import LinearRegression, LogisticRegression, ModelResult
 from dsl.helpers import _logistic
 
 
@@ -45,6 +45,27 @@ def _make_logit_frame(n=4000, p_label=0.15, proxy_acc=0.8, seed=0):
     )
     oracle = LogisticRegression().fit(
         Y=y_full, X=np.column_stack([np.ones(n), X1, X2])
+    )
+    return df, oracle.coef
+
+
+def _make_linear_frame(n=4000, p_label=0.2, seed=0):
+    """Synthetic DSL linear-regression dataset with a biased surrogate."""
+    rng = np.random.default_rng(seed)
+    X = rng.normal(size=(n, 3))
+    beta = np.array([1.5, -2.0, 0.8, 0.4])
+    y_full = beta[0] + X @ beta[1:] + rng.normal(scale=1.0, size=n)
+    # surrogate biased through X1/X2, fully observed
+    pred = y_full + 0.6 * X[:, 0] - 0.3 * X[:, 1] + rng.normal(scale=0.8, size=n)
+    labeled = rng.binomial(1, p_label, size=n)
+    df = pd.DataFrame(X, columns=["X1", "X2", "X3"])
+    df["Y_full"] = y_full
+    df["pred_Y"] = pred
+    df["labeled"] = labeled
+    df["pi"] = labeled.mean()
+    df["Y"] = np.where(labeled == 1, y_full, np.nan)
+    oracle = LinearRegression().fit(
+        Y=y_full, X=np.column_stack([np.ones(n), X])
     )
     return df, oracle.coef
 
@@ -154,6 +175,90 @@ def test_dsl_logit_sample_splitting_aggregates():
 def test_dsl_logit_requires_formula_or_design_cols():
     with pytest.raises(ValueError, match="formula or design_cols"):
         DSLLogit(proxy="pro")
+
+
+# -------------------------------------------------------------------------- linear
+def test_dsl_linear_runs_and_shapes():
+    df, oracle = _make_linear_frame(seed=2)
+    model = DSLLinear(
+        formula="Y ~ X1 + X2 + X3",
+        proxy="pred_Y",
+        covariates=["X1", "X2", "X3"],
+        sample_prob="pi",
+        labeled="labeled",
+        n_cross_fit=2,
+        random_state=42,
+    ).fit(df)
+    assert isinstance(model.result_, ModelResult)
+    assert model.coef_.shape == (4,)
+    assert model.vcov_.shape == (4, 4)
+    assert np.all(np.isfinite(model.coef_))
+    assert model.result_.names[0] == "Intercept"
+
+
+def test_dsl_linear_prediction_path_is_ols_on_pseudo_outcome():
+    """With prediction= supplied, DSLLinear == OLS of ytilde on X with HC0 SEs."""
+    df, _ = _make_linear_frame(seed=4)
+    model = DSLLinear(
+        formula="Y ~ X1 + X2 + X3",
+        prediction="pred_Y",
+        sample_prob="pi",
+        labeled="labeled",
+    ).fit(df)
+
+    R = df["labeled"].to_numpy() == 1
+    pi = df["pi"].to_numpy()
+    y = df["Y_full"].to_numpy()
+    q = df["pred_Y"].to_numpy()
+    ytilde = q + R * (y - q) / pi
+    Xm = np.column_stack([np.ones(len(df)), df["X1"], df["X2"], df["X3"]])
+    ref = LinearRegression().fit(Y=ytilde, X=Xm)
+
+    np.testing.assert_allclose(model.coef_, ref.coef, rtol=1e-10)
+    np.testing.assert_allclose(model.se_, ref.se, rtol=1e-10)
+
+
+def test_dsl_linear_no_nan_with_missing_labels():
+    df, _ = _make_linear_frame(seed=3)
+    assert df["Y"].isna().mean() > 0.5
+    model = DSLLinear(
+        formula="Y ~ X1 + X2 + X3",
+        proxy="pred_Y",
+        covariates=["X1", "X2", "X3"],
+        sample_prob="pi",
+        labeled="labeled",
+        random_state=7,
+    ).fit(df)
+    assert np.all(np.isfinite(model.pseudo_outcome_))
+    assert np.all(np.isfinite(model.coef_))
+
+
+def test_dsl_linear_less_biased_than_surrogate_only():
+    dsl_err, so_err = [], []
+    for seed in range(6):
+        df, oracle = _make_linear_frame(seed=100 + seed)
+        n = len(df)
+        Xm = np.column_stack([np.ones(n), df["X1"], df["X2"], df["X3"]])
+        so = LinearRegression().fit(Y=df["pred_Y"].to_numpy(), X=Xm)
+        dsl = DSLLinear(
+            formula="Y ~ X1 + X2 + X3",
+            prediction="pred_Y",
+            sample_prob="pi",
+            labeled="labeled",
+        ).fit(df)
+        so_err.append(np.abs(so.coef - oracle))
+        dsl_err.append(np.abs(dsl.coef_ - oracle))
+    assert np.mean(dsl_err) < np.mean(so_err)
+
+
+def test_dsl_linear_requires_formula_or_design_cols():
+    with pytest.raises(ValueError, match="formula or design_cols"):
+        DSLLinear(proxy="pred_Y")
+
+
+def test_dsl_estimator_requires_proxy_or_prediction():
+    with pytest.raises(ValueError, match="proxy .* or prediction"):
+        DSLLinear(formula="Y ~ X1")
 
 
 # ---------------------------------------------------------------------------- mean

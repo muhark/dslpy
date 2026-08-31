@@ -9,8 +9,8 @@ are mostly *predicted* (by an LLM or other imperfect "surrogate"), with only a
 random subset hand-labeled. It debiases the surrogate labels using the labeled
 subset and the known sampling probabilities.
 
-Algorithm (per :class:`DSLLogit` / :class:`DSLMean`)
-===================================================
+Algorithm (per :class:`DSLLogit` / :class:`DSLLinear` / :class:`DSLMean`)
+=======================================================================
 
 Given data ``{R_i, R_i Y_i, Q_i, X_i}`` and known gold-standard sampling
 probability ``pi_i``:
@@ -31,11 +31,18 @@ probability ``pi_i``:
 5. Optionally repeat 1--4 over ``n_sample_splits`` random fold assignments and
    combine with the double-ML median rule
    ``coef = median_s(coef_s)``,
-   ``se = sqrt(median_s(se_s^2 + (coef_s - coef)^2))``.
+   ``se = sqrt(median_s(se_s^2 + (coef_s - coef)^2))``,
+   ``vcov = median_s(V_s + (coef_s - coef)(coef_s - coef)')``.
 
-This is a faithful port of the reference R functions ``debias_logit`` /
-``debias_measure`` (with ``cross_fit`` / ``sample_split`` renamed to
-``n_cross_fit`` / ``n_sample_splits``).
+The terminal estimating equation is: the GMM logistic score for
+:class:`DSLLogit`, ordinary least squares with an HC0 sandwich for
+:class:`DSLLinear`, and the sample mean for :class:`DSLMean`.
+
+This follows the reference R implementations -- the NeurIPS replication's
+``debias_logit`` / ``debias_measure`` and the published ``dsl`` package's
+``model = "lm"`` -- with ``cross_fit`` / ``sample_split`` renamed to
+``n_cross_fit`` / ``n_sample_splits``. Passing ``prediction=`` uses a supplied
+column as the nuisance directly instead of cross-fitting one.
 """
 
 from __future__ import annotations
@@ -45,7 +52,12 @@ import pandas as pd
 from sklearn.ensemble import RandomForestRegressor
 
 from dsl.data_utils import DSLData
-from dsl.estimators import LogisticRegression, MeanEstimator, ModelResult
+from dsl.estimators import (
+    LinearRegression,
+    LogisticRegression,
+    MeanEstimator,
+    ModelResult,
+)
 from dsl.nuisance import NuisanceModel
 
 
@@ -58,9 +70,10 @@ class _DSLBase:
     def __init__(
         self,
         *,
-        proxy: str | list[str],
+        proxy: str | list[str] | None = None,
         covariates: str | list[str] | None = None,
         outcome: str | None = None,
+        prediction: str | list[str] | None = None,
         sample_prob: str | float | None = None,
         labeled: str | None = None,
         n_cross_fit: int = 2,
@@ -69,9 +82,13 @@ class _DSLBase:
         sl_kwargs: dict | None = None,
         random_state: int = 634,
     ) -> None:
-        self.proxy = proxy
+        if proxy is None and prediction is None:
+            msg = "specify proxy (to learn the nuisance) or prediction (to plug it in directly)"
+            raise ValueError(msg)
+        self.proxy = proxy if proxy is not None else prediction
         self.covariates = covariates
         self.outcome = outcome
+        self.prediction = prediction
         self.sample_prob = sample_prob
         self.labeled = labeled
         self.n_cross_fit = int(n_cross_fit)
@@ -96,7 +113,7 @@ class _DSLBase:
     # ------------------------------------------------------------------ fit
     def fit(self, data: pd.DataFrame) -> _DSLBase:
         self.data_ = self._build_data(data)
-        if self.data_.n_labeled < self.n_cross_fit:
+        if self.prediction is None and self.data_.n_labeled < self.n_cross_fit:
             msg = (
                 f"need at least n_cross_fit={self.n_cross_fit} labeled units, "
                 f"got {self.data_.n_labeled}"
@@ -104,10 +121,12 @@ class _DSLBase:
             raise ValueError(msg)
 
         rng = np.random.default_rng(self.random_state)
+        # A directly-supplied prediction column is deterministic: one "split".
+        n_splits = 1 if self.prediction is not None else self.n_sample_splits
         points: list[np.ndarray] = []
         ses: list[np.ndarray] = []
         vcovs: list[np.ndarray | None] = []
-        for _ in range(self.n_sample_splits):
+        for _ in range(n_splits):
             ytilde = self._pseudo_outcome(self.data_, rng)
             res = self._fit_terminal(ytilde, self.data_)
             points.append(np.atleast_1d(res.coef))
@@ -119,12 +138,18 @@ class _DSLBase:
         coef = np.median(point_mat, axis=0)
         se = np.sqrt(np.median(se_mat**2 + (point_mat - coef) ** 2, axis=0))
 
+        # Double-ML combination of the split covariance matrices (matches the
+        # published R ``dsl`` package): median of ``V_s + (b_s - b)(b_s - b)'``.
         vcov: np.ndarray | None
         if any(v is None for v in vcovs):
             vcov = None
         else:
-            vcov = np.median(np.stack(vcovs), axis=0)
-            np.fill_diagonal(vcov, se**2)
+            adjusted = [
+                v + np.outer(point_mat[s] - coef, point_mat[s] - coef)
+                for s, v in enumerate(vcovs)
+            ]
+            vcov = np.median(np.stack(adjusted), axis=0)
+            vcov = 0.5 * (vcov + vcov.T)
 
         names = self.data_.design_terms
         self.result_ = ModelResult(coef=coef, se=se, vcov=vcov, names=names)
@@ -136,6 +161,14 @@ class _DSLBase:
 
     # --------------------------------------------------------- pseudo-outcome
     def _pseudo_outcome(self, d: DSLData, rng: np.random.Generator) -> np.ndarray:
+        if d.prediction is not None:
+            # ``ghat`` is supplied directly (no cross-fitting), matching the
+            # ``prediction=`` path of the R ``dsl`` package.
+            ghat = d.prediction
+            y_filled = np.where(d.R, d.y, 0.0)
+            pi_safe = np.where(d.R, d.pi, 1.0)
+            return ghat + d.R * (y_filled - ghat) / pi_safe
+
         n = d.n
         k = self.n_cross_fit
         idx_labeled = np.flatnonzero(d.R)
@@ -344,6 +377,110 @@ class DSLMean(_DSLBase):
         res = MeanEstimator().fit(ytilde)
         res.names = [data.outcome]
         return res
+
+    def summary(self, alpha: float = 0.05) -> str:
+        return self.result_.summary(alpha)
+
+
+class DSLLinear(_DSLBase):
+    """
+    Design-based linear regression (OLS).
+
+    The terminal estimator is OLS of the bias-corrected pseudo-outcome on the
+    design matrix, with an HC0 heteroskedasticity-robust variance -- the form
+    the published R ``dsl`` package's ``model = "lm"`` moment condition reduces
+    to when the regression design is not itself predicted.
+
+    Parameters
+    ----------
+    formula : str, optional
+        Patsy formula, e.g. ``"Y ~ X1 + X2"``. Mutually exclusive with
+        ``design_cols``.
+    design_cols : str or list of str, optional
+        Explicit predictor columns; an intercept is prepended. Requires
+        ``outcome``.
+    outcome : str, optional
+        Outcome column name (only needed with ``design_cols``).
+    proxy : str or list of str, optional
+        Surrogate column(s) used as features for the learned nuisance
+        ``g(Q, X) = E[Y | Q, X, R = 1]``.
+    prediction : str or list of str, optional
+        Pre-computed prediction column(s) to use as ``g`` *directly*, skipping
+        cross-fitting (mirrors the R ``dsl`` ``prediction=`` argument). Give
+        either ``proxy`` or ``prediction``; if multiple ``prediction`` columns
+        are given they are averaged.
+    covariates : str or list of str, optional
+        Extra features for the learned nuisance beyond the proxy (ignored when
+        ``prediction`` is used).
+    sample_prob : str or float, optional
+        Column of known sampling probabilities ``pi`` (or a constant).
+    labeled : str, optional
+        Binary column flagging hand-labeled units. Defaults to
+        ``outcome.notna()``.
+    n_cross_fit, n_sample_splits : int
+        Cross-fitting folds and outer sample-splitting repetitions (unused when
+        ``prediction`` is supplied).
+    sl_estimator, sl_kwargs :
+        Nuisance learner class / kwargs (default
+        :class:`~sklearn.ensemble.RandomForestRegressor`).
+    """
+
+    _ipw = True
+
+    def __init__(
+        self,
+        *,
+        formula: str | None = None,
+        design_cols: str | list[str] | None = None,
+        outcome: str | None = None,
+        proxy: str | list[str] | None = None,
+        prediction: str | list[str] | None = None,
+        covariates: str | list[str] | None = None,
+        sample_prob: str | float | None = None,
+        labeled: str | None = None,
+        n_cross_fit: int = 2,
+        n_sample_splits: int = 1,
+        sl_estimator: type = RandomForestRegressor,
+        sl_kwargs: dict | None = None,
+        random_state: int = 634,
+    ) -> None:
+        if formula is None and design_cols is None:
+            msg = "DSLLinear requires either formula or design_cols"
+            raise ValueError(msg)
+        if formula is not None and design_cols is not None:
+            msg = "pass only one of formula or design_cols"
+            raise ValueError(msg)
+        super().__init__(
+            proxy=proxy,
+            prediction=prediction,
+            covariates=covariates,
+            outcome=outcome,
+            sample_prob=sample_prob,
+            labeled=labeled,
+            n_cross_fit=n_cross_fit,
+            n_sample_splits=n_sample_splits,
+            sl_estimator=sl_estimator,
+            sl_kwargs=sl_kwargs,
+            random_state=random_state,
+        )
+        self.formula = formula
+        self.design_cols = design_cols
+
+    def _build_data(self, data: pd.DataFrame) -> DSLData:
+        return DSLData.from_frame(
+            data,
+            proxy=self.proxy,
+            prediction=self.prediction,
+            formula=self.formula,
+            design_cols=self.design_cols,
+            outcome=self.outcome,
+            covariates=self.covariates,
+            labeled=self.labeled,
+            sample_prob=self.sample_prob,
+        )
+
+    def _fit_terminal(self, ytilde: np.ndarray, data: DSLData) -> ModelResult:
+        return LinearRegression().fit(Y=ytilde, X=data.X)
 
     def summary(self, alpha: float = 0.05) -> str:
         return self.result_.summary(alpha)

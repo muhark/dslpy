@@ -6,8 +6,8 @@ dsl: Python Implementation of Design-based Supervised Learning (Egami, Hinck, St
 
 from __future__ import annotations
 
-from dsl.dsl import DSLLogit, DSLMean
+from dsl.dsl import DSLLinear, DSLLogit, DSLMean
 
 __version__ = "0.1.0"
 
-__all__ = ["__version__", "DSLLogit", "DSLMean"]
+__all__ = ["__version__", "DSLLinear", "DSLLogit", "DSLMean"]

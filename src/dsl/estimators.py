@@ -10,20 +10,24 @@ Currently implemented:
 """
 
 
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Optional
+
 import numpy as np
-from typing import Optional, Sequence
 from numpy.typing import NDArray
 from scipy.optimize import minimize
 from scipy.stats import norm
-from dataclasses import dataclass
 
 from .helpers import (
-    _scale,
-    _logistic,
     _confidence_intervals,
-    _logit_objective,
+    _logistic,
     _logit_jacobian,
-    _mean_estimator
+    _logit_objective,
+    _mean_estimator,
+    _scale,
 )
 
 
@@ -150,7 +154,7 @@ class LogisticRegression:
         mean_X = np.mean(X[:, 1:], axis=0)
         sd_X = np.std(X[:, 1:], axis=0, ddof=1)
         D_1 = np.concatenate((np.array([1]), -mean_X / sd_X))
-        D_2 = np.concatenate((np.zeros((len(sd_X), 1)), np.diag((1 / sd_X))), axis=1)
+        D_2 = np.concatenate((np.zeros((len(sd_X), 1)), np.diag(1 / sd_X)), axis=1)
         D = np.concatenate((D_1[np.newaxis, :], D_2))
 
         # Correct
@@ -167,7 +171,6 @@ class MeanEstimator:
         """
         Initialize the MeanEstimator.
         """
-        pass
 
     def fit(self, Y: NDArray[np.float64]) -> ModelResult:
         """
@@ -186,5 +189,43 @@ class MeanEstimator:
             vcov=vcov
         )
         return self.result
-    
+
+
+class LinearRegression:
+    """
+    Ordinary least squares with a heteroskedasticity-robust (HC0) sandwich
+    variance.
+
+    This is the terminal solver for :class:`~dsl.dsl.DSLLinear`. The published
+    R ``dsl`` package's ``model = "lm"`` moment condition and Jacobian collapse
+    to exactly this estimator when the regression design is not itself
+    predicted: ``beta_hat = (X'X)^{-1} X'Y`` with
+
+        ``vcov = (X'X)^{-1} (sum_i x_i x_i' e_i^2) (X'X)^{-1}``  and  ``e = Y - X beta_hat``.
+    """
+
+    def fit(self, Y: NDArray[np.float64], X: NDArray[np.float64]) -> ModelResult:
+        """
+        Fit OLS of ``Y`` on ``X`` (``X`` must already include an intercept column).
+
+        Args:
+            Y (NDArray[np.float64]): Dependent variable (the DSL pseudo-outcome)
+            X (NDArray[np.float64]): Design matrix, intercept first
+
+        Returns:
+            ModelResult: coefficients, HC0 standard errors, and the vcov matrix
+        """
+        Y = np.asarray(Y, dtype=np.float64)
+        X = np.asarray(X, dtype=np.float64)
+
+        xtx_inv = np.linalg.pinv(X.T @ X)
+        beta_hat: NDArray[np.float64] = xtx_inv @ (X.T @ Y)
+
+        resid = Y - X @ beta_hat
+        meat = X.T @ (X * (resid**2)[:, np.newaxis])  # sum_i x_i x_i' e_i^2
+        vcov: NDArray[np.float64] = xtx_inv @ meat @ xtx_inv  # HC0, no dof correction
+        se: NDArray[np.float64] = np.sqrt(np.diagonal(vcov))
+
+        self.result = ModelResult(beta_hat, se, vcov)
+        return self.result
 

@@ -72,6 +72,7 @@ class DSLData:
     R: np.ndarray
     pi: np.ndarray
     outcome: str
+    prediction: np.ndarray | None = None
 
     @property
     def n(self) -> int:
@@ -91,6 +92,7 @@ class DSLData:
         design_cols: str | list[str] | None = None,
         outcome: str | None = None,
         covariates: str | list[str] | None = None,
+        prediction: str | list[str] | None = None,
         labeled: str | None = None,
         sample_prob: str | float | None = None,
     ) -> DSLData:
@@ -103,6 +105,7 @@ class DSLData:
             msg = "at least one proxy column must be specified"
             raise ValueError(msg)
         covariate_cols = _as_str_list(covariates, "covariates")
+        prediction_cols = _as_str_list(prediction, "prediction")
         design_col_list = _as_str_list(design_cols, "design_cols")
 
         # --- target design matrix X and outcome name -------------------------------
@@ -178,6 +181,15 @@ class DSLData:
             msg = "labeled units (R == 1) must have a non-missing outcome"
             raise ValueError(msg)
 
+        # --- directly-supplied prediction (plug-in nuisance) ---------------------
+        prediction_arr: np.ndarray | None = None
+        if prediction_cols:
+            _require_columns(data, prediction_cols)
+            prediction_arr = data[prediction_cols].to_numpy(dtype=float).mean(axis=1)
+            if np.any(~np.isfinite(prediction_arr)):
+                msg = "prediction columns must be fully observed and finite"
+                raise ValueError(msg)
+
         return cls(
             y=y,
             X=X,
@@ -187,6 +199,7 @@ class DSLData:
             R=R,
             pi=pi,
             outcome=outcome_name,
+            prediction=prediction_arr,
         )
 
 
