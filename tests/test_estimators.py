@@ -5,6 +5,7 @@ Tests for dsl.estimators module
 import pytest
 import numpy as np
 from dsl.estimators import (
+    LinearRegression,
     LogisticRegression,
     MeanEstimator,
     ModelResult,
@@ -176,11 +177,48 @@ def test_logistic_regression_input_validation():
     Test that LogisticRegression handles input validation properly.
     """
     lr = LogisticRegression()
-    
+
     # Test with mismatched dimensions
     Y = np.array([0, 1, 1], dtype=np.float64)
     X = np.ones((4, 2), dtype=np.float64)  # Different number of rows
-    
+
     with pytest.raises((AssertionError, ValueError)):
         lr.fit(Y, X)
+
+
+def test_linear_regression_recovers_ols():
+    """LinearRegression.fit reproduces the closed-form OLS coefficients."""
+    rng = np.random.default_rng(0)
+    n = 500
+    X = np.column_stack([np.ones(n), rng.normal(size=(n, 3))])
+    beta_true = np.array([1.0, -2.0, 0.5, 3.0])
+    Y = X @ beta_true + rng.normal(scale=0.5, size=n)
+
+    result = LinearRegression().fit(Y=Y, X=X)
+    ols = np.linalg.lstsq(X, Y, rcond=None)[0]
+
+    assert isinstance(result, ModelResult)
+    assert np.allclose(result.coef, ols)
+    assert result.vcov.shape == (4, 4)
+    np.testing.assert_allclose(np.sign(result.coef), np.sign(beta_true))
+
+
+def test_linear_regression_hc0_matches_manual():
+    """The sandwich SEs equal the textbook HC0 formula."""
+    rng = np.random.default_rng(1)
+    n = 800
+    X = np.column_stack([np.ones(n), rng.normal(size=(n, 2))])
+    # heteroskedastic errors
+    Y = X @ np.array([0.5, 1.0, -1.0]) + rng.normal(scale=0.5 + np.abs(X[:, 1]))
+
+    result = LinearRegression().fit(Y=Y, X=X)
+
+    beta = np.linalg.solve(X.T @ X, X.T @ Y)
+    e = Y - X @ beta
+    bread = np.linalg.inv(X.T @ X)
+    meat = X.T @ (X * (e**2)[:, None])
+    hc0 = bread @ meat @ bread
+
+    np.testing.assert_allclose(result.vcov, hc0, rtol=1e-10)
+    np.testing.assert_allclose(result.se, np.sqrt(np.diag(hc0)), rtol=1e-10)
 
