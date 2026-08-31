@@ -8,8 +8,9 @@ This repository provides a Python implementation of DSL (in addition to the [exi
 
 - `DSLMean` — mean / class prevalence
 - `DSLLogit` — logistic regression
+- `DSLLinear` — linear regression (OLS, HC0 robust SEs)
 
-Linear and fixed-effects regression are planned.
+Fixed-effects regression is planned.
 
 ## Usage
 
@@ -50,6 +51,12 @@ interactions, and categoricals work as usual —
 syntax. The left-hand side must be a plain column name. If you would rather pass
 the design matrix columns directly, use `design_cols=[...]` with `outcome=...`
 instead of `formula`.
+
+`DSLLinear` and `DSLLogit` also accept `prediction="col"` in place of
+`proxy=`/`covariates=`: the named column is used as the nuisance `ĝ` **directly**
+(no cross-fitted forest), matching the R `dsl` package's `prediction=` argument.
+This is the fast, deterministic path when you already have out-of-model
+predictions for every row.
 
 
 
