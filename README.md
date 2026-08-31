@@ -9,8 +9,10 @@ This repository provides a Python implementation of DSL (in addition to the [exi
 - `DSLMean` — mean / class prevalence
 - `DSLLogit` — logistic regression
 - `DSLLinear` — linear regression (OLS, HC0 robust SEs)
+- `DSLClassificationMetrics` — accuracy / precision / recall / F1 of a classifier
 
-Fixed-effects regression is planned.
+Fixed-effects regression is planned. A single-entry-point `dsl(model="logit", …)`
+factory dispatches to these classes for users coming from the R package.
 
 ## Usage
 
@@ -57,6 +59,30 @@ instead of `formula`.
 (no cross-fitted forest), matching the R `dsl` package's `prediction=` argument.
 This is the fast, deterministic path when you already have out-of-model
 predictions for every row.
+
+### Evaluating a classifier
+
+To estimate how good an LLM/model classifier is over a full corpus from only a
+small gold subset:
+
+```python
+from dsl import DSLClassificationMetrics
+
+m = DSLClassificationMetrics(
+    gold="Y",              # hand labels, NaN where not labeled
+    predicted="Y_llm",     # the classifier's label for every row (what we evaluate)
+    covariates="confidence",  # optional extra features for the nuisance E[Y | …]
+    sample_prob="pi",
+    labeled="R",
+).fit(df)
+
+print(m.metrics_frame_)    # accuracy / precision / recall / f1 + SE + 95% CI
+m.f1_, m.accuracy_
+```
+
+Each metric is an AIPW-debiased mean (or a delta-method function of three of
+them), so the estimates stay valid — and unbiased under stratified gold sampling
+— where the naive labeled-subset numbers do not.
 
 
 

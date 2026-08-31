@@ -61,6 +61,35 @@ from dsl.estimators import (
 from dsl.nuisance import NuisanceModel
 
 
+def _aggregate_splits(
+    points: list[np.ndarray],
+    ses: list[np.ndarray],
+    vcovs: list[np.ndarray | None],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Double-ML combination over sample splits (matches the published R ``dsl``).
+
+    ``coef = median_s(b_s)``,
+    ``se   = sqrt(median_s(se_s^2 + (b_s - coef)^2))``,
+    ``vcov = median_s(V_s + (b_s - coef)(b_s - coef)')`` (symmetrised).
+    """
+    point_mat = np.vstack(points)
+    se_mat = np.vstack(ses)
+    coef = np.median(point_mat, axis=0)
+    se = np.sqrt(np.median(se_mat**2 + (point_mat - coef) ** 2, axis=0))
+
+    vcov: np.ndarray | None
+    if any(v is None for v in vcovs):
+        vcov = None
+    else:
+        adjusted = [
+            v + np.outer(point_mat[s] - coef, point_mat[s] - coef)
+            for s, v in enumerate(vcovs)
+        ]
+        vcov = np.median(np.stack(adjusted), axis=0)
+        vcov = 0.5 * (vcov + vcov.T)
+    return coef, se, vcov
+
+
 class _DSLBase:
     """Shared cross-fitting / sample-splitting orchestration for DSL estimators."""
 
@@ -133,26 +162,10 @@ class _DSLBase:
             ses.append(np.atleast_1d(res.se))
             vcovs.append(res.vcov)
 
-        point_mat = np.vstack(points)
-        se_mat = np.vstack(ses)
-        coef = np.median(point_mat, axis=0)
-        se = np.sqrt(np.median(se_mat**2 + (point_mat - coef) ** 2, axis=0))
-
-        # Double-ML combination of the split covariance matrices (matches the
-        # published R ``dsl`` package): median of ``V_s + (b_s - b)(b_s - b)'``.
-        vcov: np.ndarray | None
-        if any(v is None for v in vcovs):
-            vcov = None
-        else:
-            adjusted = [
-                v + np.outer(point_mat[s] - coef, point_mat[s] - coef)
-                for s, v in enumerate(vcovs)
-            ]
-            vcov = np.median(np.stack(adjusted), axis=0)
-            vcov = 0.5 * (vcov + vcov.T)
-
-        names = self.data_.design_terms
-        self.result_ = ModelResult(coef=coef, se=se, vcov=vcov, names=names)
+        coef, se, vcov = _aggregate_splits(points, ses, vcovs)
+        self.result_ = ModelResult(
+            coef=coef, se=se, vcov=vcov, names=self.data_.design_terms
+        )
         self.coef_ = coef
         self.se_ = se
         self.vcov_ = vcov
@@ -160,23 +173,23 @@ class _DSLBase:
         return self
 
     # --------------------------------------------------------- pseudo-outcome
-    def _pseudo_outcome(self, d: DSLData, rng: np.random.Generator) -> np.ndarray:
-        if d.prediction is not None:
-            # ``ghat`` is supplied directly (no cross-fitting), matching the
-            # ``prediction=`` path of the R ``dsl`` package.
-            ghat = d.prediction
-            y_filled = np.where(d.R, d.y, 0.0)
-            pi_safe = np.where(d.R, d.pi, 1.0)
-            return ghat + d.R * (y_filled - ghat) / pi_safe
+    def _crossfit_ghat(self, d: DSLData, rng: np.random.Generator) -> np.ndarray:
+        r"""Per-row nuisance predictions ``\hat{g}(Q, X) = E[Y | Q, X, R = 1]``.
 
-        n = d.n
+        Labeled units get their out-of-fold prediction; unlabeled units get the
+        average over the ``n_cross_fit`` fold models. When ``prediction=`` was
+        supplied that column is returned as-is (no cross-fitting).
+        """
+        if d.prediction is not None:
+            return d.prediction
+
         k = self.n_cross_fit
         idx_labeled = np.flatnonzero(d.R)
         idx_unlabeled = np.flatnonzero(~d.R)
         folds = rng.integers(0, k, size=idx_labeled.shape[0])
 
-        ytilde = np.zeros(n, dtype=float)
-        assigned = np.zeros(n, dtype=bool)
+        ghat = np.zeros(d.n, dtype=float)
+        assigned = np.zeros(d.n, dtype=bool)
         unlab_sum = np.zeros(idx_unlabeled.shape[0], dtype=float)
         unlab_models = 0
 
@@ -195,9 +208,7 @@ class _DSLBase:
                 random_state=self.random_state + fold,
             )
             nm.fit(d.Z[tr], d.y[tr], d.pi[tr])
-
-            ghat_te = nm.predict(d.Z[te])
-            ytilde[te] = ghat_te + (d.y[te] - ghat_te) / d.pi[te]
+            ghat[te] = nm.predict(d.Z[te])
             assigned[te] = True
 
             if idx_unlabeled.shape[0]:
@@ -205,7 +216,7 @@ class _DSLBase:
                 unlab_models += 1
 
         if idx_unlabeled.shape[0]:
-            ytilde[idx_unlabeled] = unlab_sum / max(unlab_models, 1)
+            ghat[idx_unlabeled] = unlab_sum / max(unlab_models, 1)
             assigned[idx_unlabeled] = True
 
         # Fallback for the (vanishingly rare) case where a labeled unit never
@@ -219,10 +230,16 @@ class _DSLBase:
                 random_state=self.random_state,
             )
             nm.fit(d.Z[idx_labeled], d.y[idx_labeled], d.pi[idx_labeled])
-            ghat = nm.predict(d.Z[missed])
-            ytilde[missed] = ghat + (d.y[missed] - ghat) / d.pi[missed]
+            ghat[missed] = nm.predict(d.Z[missed])
 
-        return ytilde
+        return ghat
+
+    def _pseudo_outcome(self, d: DSLData, rng: np.random.Generator) -> np.ndarray:
+        r"""Bias-corrected pseudo-outcome ``\hat{g} + R (Y - \hat{g}) / \pi``."""
+        ghat = self._crossfit_ghat(d, rng)
+        y_filled = np.where(d.R, d.y, 0.0)
+        pi_safe = np.where(d.R, d.pi, 1.0)
+        return ghat + d.R * (y_filled - ghat) / pi_safe
 
 
 class DSLLogit(_DSLBase):
