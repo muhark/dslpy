@@ -11,9 +11,10 @@ Currently implemented:
 
 
 import numpy as np
-from typing import Optional
+from typing import Optional, Sequence
 from numpy.typing import NDArray
 from scipy.optimize import minimize
+from scipy.stats import norm
 from dataclasses import dataclass
 
 from .helpers import (
@@ -34,6 +35,7 @@ class ModelResult:
     coef: NDArray[np.float64]
     se: NDArray[np.float64]
     vcov: NDArray[np.float64]|None
+    names: Optional[Sequence[str]] = None
 
     def confidence_intervals(self, alpha: float = 0.05) -> NDArray[np.float64]:
         """
@@ -46,6 +48,34 @@ class ModelResult:
             NDArray[np.float64]: Confidence intervals for the coefficients
         """
         return _confidence_intervals(self.coef, self.se, alpha)
+
+    def summary(self, alpha: float = 0.05) -> str:
+        """
+        Return a statsmodels-style coefficient table as a string.
+
+        Args:
+            alpha (float): Significance level for the reported interval (default: 0.05)
+        """
+        names = list(self.names) if self.names is not None else [
+            f"x{i}" for i in range(len(self.coef))
+        ]
+        ci = self.confidence_intervals(alpha)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            z = np.where(self.se > 0, self.coef / self.se, np.nan)
+        pvals = 2 * norm.sf(np.abs(z))
+        width = max((len(n) for n in names), default=1)
+        header = (
+            f"{'':<{width}}  {'coef':>10} {'std err':>10} {'z':>8} "
+            f"{'P>|z|':>8} {'[' + format(alpha / 2, '.3f'):>9} "
+            f"{format(1 - alpha / 2, '.3f') + ']':>9}"
+        )
+        lines = [header, "-" * len(header)]
+        for i, name in enumerate(names):
+            lines.append(
+                f"{name:<{width}}  {self.coef[i]:>10.4f} {self.se[i]:>10.4f} "
+                f"{z[i]:>8.3f} {pvals[i]:>8.3f} {ci[i, 0]:>9.4f} {ci[i, 1]:>9.4f}"
+            )
+        return "\n".join(lines)
 
 
 class LogisticRegression:

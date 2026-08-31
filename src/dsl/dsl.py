@@ -1,148 +1,349 @@
 r"""
-Design-based Supervised Learning (DSL) module.
+Design-based Supervised Learning (DSL) estimators.
+
 Authors:
-  - Musashi hinck
+  - Musashi Hinck
 
-Notes:
+DSL gives valid downstream inference when a regression is run on outcomes that
+are mostly *predicted* (by an LLM or other imperfect "surrogate"), with only a
+random subset hand-labeled. It debiases the surrogate labels using the labeled
+subset and the known sampling probabilities.
 
-- Initially writing it just for logistic regression.
-- TODO: Add linear regression
-- TODO: Add fixed effects regression
-- Idea: implement like a sklearn estimator. (Does it make sense to have a predict method?)
-- NOTE: how to manage multiprocessing? We can run over sample splits + cross validation folds in parallel, but we need to allocate threads appropriately.
+Algorithm (per :class:`DSLLogit` / :class:`DSLMean`)
+===================================================
 
+Given data ``{R_i, R_i Y_i, Q_i, X_i}`` and known gold-standard sampling
+probability ``pi_i``:
 
-DSL Algorithm
-=============
+1. Randomly assign the **labeled** units to ``K`` cross-fitting folds.
+2. For each fold ``k``: fit ``g_k = E[Y | Q, X, R = 1]`` on the labeled units
+   *not* in ``k`` (inverse-propensity weighted for the logit estimand), then
+   predict on the held-out labeled fold and on every unlabeled unit.
+3. Build the bias-corrected pseudo-outcome (eq. 4)
 
-Inputs:
-- Data {R_i, R_iY_i, Q_i, X_i, W_i} for i = 1, ..., n
-- Known gold-standard probability \pi(Q_i, W_i, X_i) for all i
+   .. math:: \tilde{Y}_i = \hat{g}(Q_i, X_i) + \frac{R_i}{\pi_i}
+             \bigl(Y_i - \hat{g}(Q_i, X_i)\bigr)
 
-Algorithm:
-1. Randomly partition observation indices into K groups \mathcal{D}_k where k  = 1, ..., K
-2. Learn \hat{g}_k from gold-standard documents not in \mathcal{D}_k by predicting Y with (Q, W, X)
-3. For documents i \in \mathcal{D}_k, construct bias-corrected pseudo-outcome \tilde{Y}_i^k (eq. 4)
-4. Solving the logistic regression moment equation by replacing Y_i with \tilde{Y}_i^k (eq. 5)
+   Unlabeled units get ``\tilde{Y}_i = \hat{g}(Q_i, X_i)`` averaged over the
+   ``K`` fold models.
+4. Solve the target estimating equation with ``\tilde{Y}`` in place of ``Y``
+   (eq. 5) and report a heteroskedasticity-robust sandwich variance.
+5. Optionally repeat 1--4 over ``n_sample_splits`` random fold assignments and
+   combine with the double-ML median rule
+   ``coef = median_s(coef_s)``,
+   ``se = sqrt(median_s(se_s^2 + (coef_s - coef)^2))``.
 
-Outputs:
-- Estimated coefficients \hat{\beta} from logistic regression
-- Estimated variance-covariance matrix \hat{V}
-
-Equations:
-4. \tilde{Y}_i^k := \hat{g}_k(Q_i, W_i, X_i) + R_i / \pi(Q_i, W_i, X_i) (Y_i - \hat{g}_k(Q_i, W_i, X_i))
-5. \sum_{k=1}^K \sum_{i \in \mathcal{D}_k} (\tilde{Y}_i^k - expit(X_i^T \beta))X_i = 0
-
-NOTE: Missing the bias correction term in the current implementation.
-
+This is a faithful port of the reference R functions ``debias_logit`` /
+``debias_measure`` (with ``cross_fit`` / ``sample_split`` renamed to
+``n_cross_fit`` / ``n_sample_splits``).
 """
 
-from enum import Enum
+from __future__ import annotations
+
 import numpy as np
 import pandas as pd
-from sklearn.base import BaseEstimator
-from sklearn.linear_model import LinearRegression
 from sklearn.ensemble import RandomForestRegressor
-from sklearn.model_selection import BaseCrossValidator, StratifiedKFold
 
+from dsl.data_utils import DSLData
 from dsl.estimators import LogisticRegression, MeanEstimator, ModelResult
-from dsl.data_utils import DSLDataset
+from dsl.nuisance import NuisanceModel
 
 
-class DSLModelType(Enum):
-    LOGISTIC = "logistic"
-    LINEAR = "linear"
-    MEAN = "mean"
+class _DSLBase:
+    """Shared cross-fitting / sample-splitting orchestration for DSL estimators."""
 
-    @staticmethod
-    def get_estimator(model_type: str):
-        match model_type:
-            case DSLModelType.LOGISTIC.value:
-                return LogisticRegression().fit
-            case DSLModelType.LINEAR.value:
-                return LinearRegression
-            case DSLModelType.MEAN.value:
-                return MeanEstimator().fit
-            case _:
-                raise ValueError(f"Unknown model_type: {model_type}")
-
-
-class DSLModel:
+    #: whether the nuisance model is inverse-propensity weighted (logit: yes, mean: no)
+    _ipw: bool = True
 
     def __init__(
         self,
-        data: pd.DataFrame,
-        gold_standard_col: str,
-        predicted_val_cols: str | list[str],
-        regressor_cols: str | list[str] | None = None,
-        predictor_cols: str | list[str] | None = None,
-        sample_weights: str | None = None,
-        missing_indicator: str | None = None,
-        model_type: str = "logistic",
+        *,
+        proxy: str | list[str],
+        covariates: str | list[str] | None = None,
+        outcome: str | None = None,
+        sample_prob: str | float | None = None,
+        labeled: str | None = None,
+        n_cross_fit: int = 2,
+        n_sample_splits: int = 1,
+        sl_estimator: type = RandomForestRegressor,
+        sl_kwargs: dict | None = None,
         random_state: int = 634,
-        n_cross_fit: int = 5,
-        sl_estimator: BaseEstimator = RandomForestRegressor,
-        cv_iterator: BaseCrossValidator = StratifiedKFold,
-        sl_kwargs: dict = {},
-        cv_iterator_kwargs: dict = {},
     ) -> None:
-        self.data = DSLDataset(
-            data=data,
-            gold_standard_col=gold_standard_col,
-            predicted_val_cols=predicted_val_cols,
-            regressor_cols=regressor_cols,
-            predictor_cols=predictor_cols,
-            sample_weights=sample_weights,
-            missing_indicator=missing_indicator,
-        )
-        self.model_type = model_type
-        self.dsl_estimator = DSLModelType.get_estimator(model_type)
-        self.random_state = random_state
-        # Initialize cross-fitting parameters
-        self._sl_estimators = [
-            sl_estimator(**sl_kwargs | {"random_state": self.random_state + k_idx})
-            for k_idx in range(n_cross_fit)
-        ]
-        self.cv = cv_iterator(**cv_iterator_kwargs | {"n_splits": n_cross_fit})
-        self._splits = list(self.cv.split(range(len(self.data)), self.data.R))
+        self.proxy = proxy
+        self.covariates = covariates
+        self.outcome = outcome
+        self.sample_prob = sample_prob
+        self.labeled = labeled
+        self.n_cross_fit = int(n_cross_fit)
+        self.n_sample_splits = int(n_sample_splits)
+        self.sl_estimator = sl_estimator
+        self.sl_kwargs = dict(sl_kwargs or {})
+        self.random_state = int(random_state)
+        if self.n_cross_fit < 2:
+            msg = "n_cross_fit must be at least 2"
+            raise ValueError(msg)
+        if self.n_sample_splits < 1:
+            msg = "n_sample_splits must be at least 1"
+            raise ValueError(msg)
 
-    def fit(
-        self,
-    ) -> ModelResult:
-        """
-        Split into K folds
-        For each fold k in K
-            Fit model g_k on data not in fold k
-            Predict ytilde in k
-        Concatenate ytilde_k to create ytilde
-        Fit DSL estimator on ytilde ~ X
-        """
-        # Init SL estimators
-        self.pseudo_outcome = np.zeros_like(self.data.y, dtype=float)
-        for fold_idx, (train_idx, test_idx) in enumerate(self._splits):
-            self.pseudo_outcome[test_idx] = self._fit_fold(fold_idx, train_idx, test_idx)
-        # Fit DSL estimator on outcome
-        estimator_args = {"Y": self.pseudo_outcome}
-        if self.data.X is not None:
-            estimator_args |= {"X": self.data.X}
-        self.result: ModelResult = self.dsl_estimator(**estimator_args)
-        return self.result
+    # ------------------------------------------------------------------ hooks
+    def _build_data(self, data: pd.DataFrame) -> DSLData:
+        raise NotImplementedError
 
-    def _fit_fold(
-        self,
-        fold_idx: int,
-        train_idx: np.ndarray,
-        test_idx: np.ndarray,
-    ) -> np.ndarray:
-        r"""
-        Fits \hat{g}_k(Q_i, W_i, X_i) on training data and predicts ytilde on test data
-        """
-        # Get train and test indices for the given fold
-        train_data = self.data[train_idx]
-        test_data = self.data[test_idx]
-        # Fit ghat
-        self._sl_estimators[fold_idx].fit(X=train_data.QWX, y=train_data.y)
-        # Predict ytilde on test data
-        ghat = self._sl_estimators[fold_idx].predict(test_data.QWX)
-        ytilde = ghat + (test_data.R / test_data.pi) * (test_data.y - ghat)
+    def _fit_terminal(self, ytilde: np.ndarray, data: DSLData) -> ModelResult:
+        raise NotImplementedError
+
+    # ------------------------------------------------------------------ fit
+    def fit(self, data: pd.DataFrame) -> _DSLBase:
+        self.data_ = self._build_data(data)
+        if self.data_.n_labeled < self.n_cross_fit:
+            msg = (
+                f"need at least n_cross_fit={self.n_cross_fit} labeled units, "
+                f"got {self.data_.n_labeled}"
+            )
+            raise ValueError(msg)
+
+        rng = np.random.default_rng(self.random_state)
+        points: list[np.ndarray] = []
+        ses: list[np.ndarray] = []
+        vcovs: list[np.ndarray | None] = []
+        for _ in range(self.n_sample_splits):
+            ytilde = self._pseudo_outcome(self.data_, rng)
+            res = self._fit_terminal(ytilde, self.data_)
+            points.append(np.atleast_1d(res.coef))
+            ses.append(np.atleast_1d(res.se))
+            vcovs.append(res.vcov)
+
+        point_mat = np.vstack(points)
+        se_mat = np.vstack(ses)
+        coef = np.median(point_mat, axis=0)
+        se = np.sqrt(np.median(se_mat**2 + (point_mat - coef) ** 2, axis=0))
+
+        vcov: np.ndarray | None
+        if any(v is None for v in vcovs):
+            vcov = None
+        else:
+            vcov = np.median(np.stack(vcovs), axis=0)
+            np.fill_diagonal(vcov, se**2)
+
+        names = self.data_.design_terms
+        self.result_ = ModelResult(coef=coef, se=se, vcov=vcov, names=names)
+        self.coef_ = coef
+        self.se_ = se
+        self.vcov_ = vcov
+        self.pseudo_outcome_ = ytilde
+        return self
+
+    # --------------------------------------------------------- pseudo-outcome
+    def _pseudo_outcome(self, d: DSLData, rng: np.random.Generator) -> np.ndarray:
+        n = d.n
+        k = self.n_cross_fit
+        idx_labeled = np.flatnonzero(d.R)
+        idx_unlabeled = np.flatnonzero(~d.R)
+        folds = rng.integers(0, k, size=idx_labeled.shape[0])
+
+        ytilde = np.zeros(n, dtype=float)
+        assigned = np.zeros(n, dtype=bool)
+        unlab_sum = np.zeros(idx_unlabeled.shape[0], dtype=float)
+        unlab_models = 0
+
+        for fold in range(k):
+            train_mask = folds != fold
+            test_mask = ~train_mask
+            if not train_mask.any() or not test_mask.any():
+                continue
+            tr = idx_labeled[train_mask]
+            te = idx_labeled[test_mask]
+
+            nm = NuisanceModel(
+                self.sl_estimator,
+                self.sl_kwargs,
+                ipw=self._ipw,
+                random_state=self.random_state + fold,
+            )
+            nm.fit(d.Z[tr], d.y[tr], d.pi[tr])
+
+            ghat_te = nm.predict(d.Z[te])
+            ytilde[te] = ghat_te + (d.y[te] - ghat_te) / d.pi[te]
+            assigned[te] = True
+
+            if idx_unlabeled.shape[0]:
+                unlab_sum += nm.predict(d.Z[idx_unlabeled])
+                unlab_models += 1
+
+        if idx_unlabeled.shape[0]:
+            ytilde[idx_unlabeled] = unlab_sum / max(unlab_models, 1)
+            assigned[idx_unlabeled] = True
+
+        # Fallback for the (vanishingly rare) case where a labeled unit never
+        # landed in a usable test fold: predict it from a full labeled-data fit.
+        missed = idx_labeled[~assigned[idx_labeled]]
+        if missed.size:
+            nm = NuisanceModel(
+                self.sl_estimator,
+                self.sl_kwargs,
+                ipw=self._ipw,
+                random_state=self.random_state,
+            )
+            nm.fit(d.Z[idx_labeled], d.y[idx_labeled], d.pi[idx_labeled])
+            ghat = nm.predict(d.Z[missed])
+            ytilde[missed] = ghat + (d.y[missed] - ghat) / d.pi[missed]
+
         return ytilde
+
+
+class DSLLogit(_DSLBase):
+    """
+    Design-based logistic regression.
+
+    Parameters
+    ----------
+    formula : str, optional
+        Patsy formula, e.g. ``"Y ~ X1 + X1_2 + X2 + X4"``. The left-hand side
+        names the gold-standard outcome column. Mutually exclusive with
+        ``design_cols``.
+    design_cols : str or list of str, optional
+        Explicit predictor columns; an intercept is prepended. Requires
+        ``outcome``.
+    outcome : str, optional
+        Outcome column name (only needed with ``design_cols``).
+    proxy : str or list of str
+        Surrogate/predicted-label column(s) ``Q``.
+    covariates : str or list of str, optional
+        Extra features for the nuisance model ``g(Q, X)`` beyond the proxy.
+    sample_prob : str or float, optional
+        Column of known gold-standard sampling probabilities ``pi`` (or a
+        constant). Defaults to 1.0.
+    labeled : str, optional
+        Binary column flagging hand-labeled units. Defaults to
+        ``outcome.notna()``.
+    n_cross_fit, n_sample_splits : int
+        Cross-fitting folds and outer sample-splitting repetitions.
+    sl_estimator : scikit-learn regressor class
+        Nuisance learner (default :class:`~sklearn.ensemble.RandomForestRegressor`,
+        the stand-in for R's ``grf::regression_forest``).
+    sl_kwargs : dict
+        Keyword arguments forwarded to ``sl_estimator``.
+    lam : float
+        Ridge term for the GMM logistic solver (matches R's ``glogit``).
+
+    After :meth:`fit`, exposes ``coef_``, ``se_``, ``vcov_`` and
+    ``result_`` (a :class:`~dsl.estimators.ModelResult`).
+    """
+
+    _ipw = True
+
+    def __init__(
+        self,
+        *,
+        formula: str | None = None,
+        design_cols: str | list[str] | None = None,
+        outcome: str | None = None,
+        proxy: str | list[str],
+        covariates: str | list[str] | None = None,
+        sample_prob: str | float | None = None,
+        labeled: str | None = None,
+        n_cross_fit: int = 2,
+        n_sample_splits: int = 1,
+        sl_estimator: type = RandomForestRegressor,
+        sl_kwargs: dict | None = None,
+        lam: float = 1e-5,
+        random_state: int = 634,
+    ) -> None:
+        if formula is None and design_cols is None:
+            msg = "DSLLogit requires either formula or design_cols"
+            raise ValueError(msg)
+        if formula is not None and design_cols is not None:
+            msg = "pass only one of formula or design_cols"
+            raise ValueError(msg)
+        super().__init__(
+            proxy=proxy,
+            covariates=covariates,
+            outcome=outcome,
+            sample_prob=sample_prob,
+            labeled=labeled,
+            n_cross_fit=n_cross_fit,
+            n_sample_splits=n_sample_splits,
+            sl_estimator=sl_estimator,
+            sl_kwargs=sl_kwargs,
+            random_state=random_state,
+        )
+        self.formula = formula
+        self.design_cols = design_cols
+        self.lam = lam
+
+    def _build_data(self, data: pd.DataFrame) -> DSLData:
+        return DSLData.from_frame(
+            data,
+            proxy=self.proxy,
+            formula=self.formula,
+            design_cols=self.design_cols,
+            outcome=self.outcome,
+            covariates=self.covariates,
+            labeled=self.labeled,
+            sample_prob=self.sample_prob,
+        )
+
+    def _fit_terminal(self, ytilde: np.ndarray, data: DSLData) -> ModelResult:
+        return LogisticRegression(lam=self.lam).fit(Y=ytilde, X=data.X)
+
+    def summary(self, alpha: float = 0.05) -> str:
+        return self.result_.summary(alpha)
+
+
+class DSLMean(_DSLBase):
+    """
+    Design-based estimator of a mean / class prevalence ``E[Y]``.
+
+    Same construction as :class:`DSLLogit` without a regression design: the
+    nuisance model is *unweighted* (matching R's ``debias_measure``) and the
+    terminal estimand is ``mean(Ytilde)`` with standard error
+    ``sd(Ytilde) / sqrt(n)``.
+    """
+
+    _ipw = False
+
+    def __init__(
+        self,
+        *,
+        outcome: str,
+        proxy: str | list[str],
+        covariates: str | list[str] | None = None,
+        sample_prob: str | float | None = None,
+        labeled: str | None = None,
+        n_cross_fit: int = 2,
+        n_sample_splits: int = 1,
+        sl_estimator: type = RandomForestRegressor,
+        sl_kwargs: dict | None = None,
+        random_state: int = 634,
+    ) -> None:
+        super().__init__(
+            proxy=proxy,
+            covariates=covariates,
+            outcome=outcome,
+            sample_prob=sample_prob,
+            labeled=labeled,
+            n_cross_fit=n_cross_fit,
+            n_sample_splits=n_sample_splits,
+            sl_estimator=sl_estimator,
+            sl_kwargs=sl_kwargs,
+            random_state=random_state,
+        )
+
+    def _build_data(self, data: pd.DataFrame) -> DSLData:
+        return DSLData.from_frame(
+            data,
+            proxy=self.proxy,
+            outcome=self.outcome,
+            covariates=self.covariates,
+            labeled=self.labeled,
+            sample_prob=self.sample_prob,
+        )
+
+    def _fit_terminal(self, ytilde: np.ndarray, data: DSLData) -> ModelResult:
+        res = MeanEstimator().fit(ytilde)
+        res.names = [data.outcome]
+        return res
+
+    def summary(self, alpha: float = 0.05) -> str:
+        return self.result_.summary(alpha)
